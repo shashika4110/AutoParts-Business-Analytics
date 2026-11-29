@@ -102,10 +102,12 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     from auth import EMAIL_PATTERN, auth_bp, roles_required
     from business_routes import business_bp
+    from credit_routes import credit_bp
     import models  # noqa: F401 - registers every model with SQLAlchemy metadata
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(business_bp)
+    app.register_blueprint(credit_bp)
 
     origins = [
         origin.strip()
