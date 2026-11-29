@@ -75,6 +75,8 @@ class Payment(db.Model):
 
     id = db.Column(ID_TYPE, primary_key=True)
     sale_id = db.Column(ID_TYPE, db.ForeignKey("sales.id", ondelete="RESTRICT"), nullable=False)
+    idempotency_key = db.Column(db.String(80), unique=True)
+    request_fingerprint = db.Column(db.String(64))
     amount_lkr = db.Column(db.Numeric(14, 2), nullable=False)
     payment_method = db.Column(db.String(24), nullable=False)
     payment_date = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
@@ -84,9 +86,11 @@ class Payment(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
 
     sale = db.relationship("Sale", back_populates="payments")
+    received_by_user = db.relationship("User", foreign_keys=[received_by])
 
     __table_args__ = (
         db.Index("idx_payments_sale_date", "sale_id", "payment_date"),
+        db.Index("uq_payments_idempotency_key", "idempotency_key", unique=True),
         db.CheckConstraint("amount_lkr > 0", name="ck_payments_amount_positive"),
         db.CheckConstraint(
             "payment_method IN ('cash', 'card', 'bank_transfer', 'other')",
