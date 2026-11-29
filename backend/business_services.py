@@ -5,7 +5,9 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
+from datetime import date, datetime, time, timezone
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -18,6 +20,7 @@ from models.sales import Payment, Sale, SaleItem
 
 CENT = Decimal("0.01")
 PAYMENT_METHODS = {"cash", "card", "bank_transfer", "other"}
+LOCAL_ZONE = ZoneInfo("Asia/Colombo")
 
 
 class BusinessError(Exception):
@@ -105,6 +108,8 @@ def serialize_sale(sale: Sale, user: User) -> dict:
                 "amount_lkr": float(payment.amount_lkr),
                 "payment_method": payment.payment_method,
                 "payment_date": payment.payment_date.isoformat(),
+                "reference_number": payment.reference_number,
+                "recorded_by": payment.received_by_user.full_name,
             }
             for payment in sale.payments
             if payment.status == "recorded"
@@ -312,19 +317,61 @@ def create_sale(payload: dict, user: User) -> Sale:
 def record_payment(sale: Sale, user: User, payload: dict) -> Payment:
     if sale.status != "completed":
         raise BusinessError("Payments can only be recorded on completed invoices", 409)
+    idempotency_key = payload.get("idempotency_key")
+    if not isinstance(idempotency_key, str) or not 8 <= len(idempotency_key) <= 80:
+        raise BusinessError("Idempotency-Key must contain 8 to 80 characters")
     amount = parse_money(payload.get("amount_lkr"), "amount_lkr", allow_zero=False)
     payment_method = payload.get("payment_method")
     if payment_method not in PAYMENT_METHODS:
         raise BusinessError("A valid payment method is required")
+    reference_number = str(payload.get("reference_number", "")).strip()[:120] or None
+    raw_payment_date = payload.get("payment_date")
+    if raw_payment_date:
+        try:
+            payment_day = date.fromisoformat(raw_payment_date)
+        except (TypeError, ValueError) as exc:
+            raise BusinessError("payment_date must use YYYY-MM-DD format") from exc
+        if payment_day.isoformat() != raw_payment_date or payment_day > datetime.now(LOCAL_ZONE).date():
+            raise BusinessError("payment_date must be a valid date no later than today")
+        payment_date = datetime.combine(payment_day, time.min, tzinfo=timezone.utc)
+    else:
+        payment_date = datetime.combine(
+            datetime.now(LOCAL_ZONE).date(),
+            time.min,
+            tzinfo=LOCAL_ZONE,
+        ).astimezone(timezone.utc)
+
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "sale_id": sale.id,
+                "amount_lkr": str(amount),
+                "payment_method": payment_method,
+                "reference_number": reference_number,
+                "payment_date": payment_date.isoformat(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    existing = Payment.query.filter_by(idempotency_key=idempotency_key).first()
+    if existing:
+        if existing.sale_id == sale.id and existing.request_fingerprint == fingerprint:
+            return existing
+        raise BusinessError("Idempotency-Key has already been used for a different payment", 409)
+
     _paid, balance, _status = payment_totals(sale)
     if amount > balance:
         raise BusinessError("Payment exceeds the invoice balance")
 
     payment = Payment(
         sale=sale,
+        idempotency_key=idempotency_key,
+        request_fingerprint=fingerprint,
         amount_lkr=amount,
         payment_method=payment_method,
-        reference_number=str(payload.get("reference_number", "")).strip()[:120] or None,
+        reference_number=reference_number,
+        payment_date=payment_date,
         received_by=user.id,
     )
     db.session.add(payment)
@@ -339,6 +386,14 @@ def record_payment(sale: Sale, user: User, payload: dict) -> Payment:
     )
     try:
         db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing = Payment.query.filter_by(idempotency_key=idempotency_key).first()
+        if existing and existing.sale_id == sale.id and existing.request_fingerprint == fingerprint:
+            return existing
+        if existing:
+            raise BusinessError("Idempotency-Key has already been used for a different payment", 409)
+        raise
     except SQLAlchemyError:
         db.session.rollback()
         raise
