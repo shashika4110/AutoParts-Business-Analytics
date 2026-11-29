@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from alembic import op
+from flask import current_app
 
 revision = "0001_initial"
 down_revision = None
@@ -37,6 +38,9 @@ TABLES_REVERSE_ORDER = (
 
 
 def upgrade():
+    if op.get_bind().dialect.name == "sqlite":
+        current_app.extensions["migrate"].db.metadata.create_all(bind=op.get_bind())
+        return
     schema_file = Path(__file__).resolve().parents[3] / "database" / "postgresql_schema.sql"
     sql = re.sub(r"(?m)^\s*--.*$", "", schema_file.read_text(encoding="utf-8"))
     for statement in sql.split(";"):
