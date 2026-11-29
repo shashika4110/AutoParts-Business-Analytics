@@ -981,7 +981,13 @@ def add_sale_payment(invoice_number: str):
     sale = Sale.query.filter_by(invoice_number=invoice_number).with_for_update().first()
     if sale is None or not _can_view_sale(sale):
         return jsonify({"error": "Invoice not found"}), 404
-    payment = record_payment(sale, g.current_user, _body())
+    payload = _body()
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if idempotency_key:
+        if payload.get("idempotency_key") and payload["idempotency_key"] != idempotency_key:
+            raise BusinessError("Conflicting idempotency keys were supplied")
+        payload["idempotency_key"] = idempotency_key
+    payment = record_payment(sale, g.current_user, payload)
     return jsonify(
         {
             "payment": {
@@ -989,6 +995,8 @@ def add_sale_payment(invoice_number: str):
                 "amount_lkr": float(payment.amount_lkr),
                 "payment_method": payment.payment_method,
                 "payment_date": payment.payment_date.isoformat(),
+                "reference_number": payment.reference_number,
+                "recorded_by": payment.received_by_user.full_name if payment.received_by_user else "Unknown",
             },
             "sale": serialize_sale(sale, g.current_user),
         }
