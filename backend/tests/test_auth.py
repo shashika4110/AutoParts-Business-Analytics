@@ -1,7 +1,10 @@
 from pathlib import Path
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import inspect as sa_inspect
 
 from app import create_app
 from extensions import db
@@ -265,6 +268,25 @@ def test_postgresql_baseline_covers_all_orm_tables():
     assert ddl_tables == set(db.metadata.tables)
 
 
+def test_sqlite_migrations_create_credit_payment_fields(tmp_path):
+    database_path = (tmp_path / "credit-migration.sqlite").as_posix()
+    application = create_app(
+        {
+            "TESTING": True,
+            "SQLALCHEMY_DATABASE_URI": f"sqlite:///{database_path}",
+            "JWT_SECRET_KEY": "test-key-not-for-production-32-bytes-minimum",
+        }
+    )
+    result = application.test_cli_runner().invoke(args=["db", "upgrade"])
+    assert result.exit_code == 0, result.output
+    with application.app_context():
+        inspector = sa_inspect(db.engine)
+        payment_columns = {column["name"] for column in inspector.get_columns("payments")}
+        payment_indexes = {index["name"] for index in inspector.get_indexes("payments")}
+        assert {"idempotency_key", "request_fingerprint"} <= payment_columns
+        assert "uq_payments_idempotency_key" in payment_indexes
+
+
 def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
     owner_token = _token(client, "owner@example.com", "owner-password-123")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
@@ -322,13 +344,96 @@ def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
     )
     assert product_after_sale.json["items"][0]["current_stock"] == 3
 
+    credit_headers = {"Authorization": f"Bearer {staff_token}"}
+    credit_response = client.get("/api/credit", headers=credit_headers)
+    assert credit_response.status_code == 200
+    credit_customer = next(
+        row for row in credit_response.json["customers"]
+        if row["customer_id"] == customer_response.json["item"]["customer_code"]
+    )
+    assert credit_customer["outstanding_balance_lkr"] == 150
+    assert credit_customer["total_purchase_amount_lkr"] == 200
+    assert credit_customer["total_amount_paid_lkr"] == 50
+    assert credit_response.json["summary"]["partially_paid_invoices"] == 1
+
+    owner_sale_response = client.post(
+        "/api/sales",
+        json={
+            "idempotency_key": "owner-credit-sale-001",
+            "customer_id": customer_id,
+            "items": [{"product_id": product_id, "quantity": 1}],
+        },
+        headers=owner_headers,
+    )
+    assert owner_sale_response.status_code == 201
+    staff_credit = client.get("/api/credit", headers=credit_headers).json
+    assert [row["invoice_number"] for row in staff_credit["invoices"]] == [sale["invoice_number"]]
+    owner_credit = client.get(
+        "/api/credit",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    ).json
+    assert owner_credit["summary"]["total_outstanding_lkr"] == 250
+    assert len(owner_credit["invoices"]) == 2
+    assert client.get(
+        f"/api/invoices/{owner_sale_response.json['sale']['invoice_number']}",
+        headers=staff_headers,
+    ).status_code == 404
+
+    customer_credit = client.get(
+        f"/api/credit/customers/{customer_id}",
+        headers=credit_headers,
+    )
+    assert customer_credit.status_code == 200
+    assert customer_credit.json["open_invoices"][0]["payment_status"] == "partially_paid"
+
+    payment_payload = {
+        "amount_lkr": 150,
+        "payment_method": "bank_transfer",
+        "payment_date": datetime.now(ZoneInfo("Asia/Colombo")).date().isoformat(),
+        "reference_number": "BANK-001",
+    }
+    payment_headers = {
+        **staff_headers,
+        "Idempotency-Key": "test-payment-request-001",
+    }
     payment_response = client.post(
         f"/api/invoices/{sale['invoice_number']}/payments",
-        json={"amount_lkr": 150, "payment_method": "bank_transfer"},
-        headers=staff_headers,
+        json=payment_payload,
+        headers=payment_headers,
     )
     assert payment_response.status_code == 201
     assert payment_response.json["sale"]["payment_status"] == "paid"
+    repeated_payment = client.post(
+        f"/api/invoices/{sale['invoice_number']}/payments",
+        json=payment_payload,
+        headers=payment_headers,
+    )
+    assert repeated_payment.status_code == 201
+    assert repeated_payment.json["payment"]["id"] == payment_response.json["payment"]["id"]
+
+    conflicting_payment = client.post(
+        f"/api/invoices/{sale['invoice_number']}/payments",
+        json={**payment_payload, "amount_lkr": 149},
+        headers=payment_headers,
+    )
+    assert conflicting_payment.status_code == 409
+    excessive_payment = client.post(
+        f"/api/invoices/{sale['invoice_number']}/payments",
+        json={**payment_payload, "amount_lkr": 1},
+        headers={**staff_headers, "Idempotency-Key": "test-payment-request-002"},
+    )
+    assert excessive_payment.status_code == 400
+
+    customer_credit = client.get(
+        f"/api/credit/customers/{customer_id}",
+        headers=credit_headers,
+    )
+    assert customer_credit.json["summary"]["outstanding_balance_lkr"] == 0
+    assert customer_credit.json["paid_invoices"][0]["payment_status"] == "paid"
+    assert len(customer_credit.json["payment_history"]) == 2
+    for export_format in ("csv", "xlsx", "pdf"):
+        export_response = client.get(f"/api/credit/export/{export_format}", headers=credit_headers)
+        assert export_response.status_code == 200
 
     insufficient = client.post(
         "/api/sales",
