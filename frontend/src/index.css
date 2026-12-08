@@ -19,3 +19,32 @@ body {
 .scrollbar-thin::-webkit-scrollbar-thumb {
   @apply rounded-full bg-slate-300;
 }
+
+.print-invoice {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  .print-invoice,
+  .print-invoice * {
+    visibility: visible !important;
+  }
+
+  .print-invoice {
+    display: block !important;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    color: #0f172a;
+    background: #fff;
+    font-family: Arial, sans-serif;
+  }
+}
