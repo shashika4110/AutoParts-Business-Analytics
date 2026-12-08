@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import selectinload
 
 from extensions import db
 from models.catalog import Customer, Inventory, Product
@@ -68,6 +69,22 @@ def payment_totals(sale: Sale) -> tuple[Decimal, Decimal, str]:
     else:
         status = "unpaid"
     return paid, max(balance, Decimal("0.00")), status
+
+
+def customer_previous_outstanding(customer_id: int, exclude_sale_id: int) -> Decimal:
+    completed_sales = db.session.scalars(
+        select(Sale)
+        .options(selectinload(Sale.payments))
+        .where(
+            Sale.customer_id == customer_id,
+            Sale.status == "completed",
+            Sale.id != exclude_sale_id,
+        )
+    ).all()
+    return sum(
+        (payment_totals(sale)[1] for sale in completed_sales),
+        start=Decimal("0.00"),
+    ).quantize(CENT)
 
 
 def serialize_sale(sale: Sale, user: User) -> dict:
