@@ -593,6 +593,24 @@ def test_customer_payment_allocates_fifo_across_outstanding_invoices(client):
     assert [row["amount_lkr"] for row in spans_two_invoices.json["allocations"]] == [200, 50]
     assert spans_two_invoices.json["allocations"][0]["payment_status"] == "paid"
     assert spans_two_invoices.json["allocations"][1]["payment_status"] == "partially_paid"
+    payment_summary = spans_two_invoices.json["payment_summary"]
+    assert payment_summary["previous_outstanding_balance_lkr"] == 200
+    assert payment_summary["current_invoice_balance_before_payment_lkr"] == 300
+    assert payment_summary["total_outstanding_before_payment_lkr"] == 500
+    assert payment_summary["payment_received_today_lkr"] == 250
+    assert payment_summary["total_customer_outstanding_after_payment_lkr"] == 250
+    assert payment_summary["payment_status"] == "partially_paid"
+    pdf_response = client.get(
+        f"/api/invoices/{current['invoice_number']}/pdf?"
+        + "&".join(
+            f"payment_id={payment_id}"
+            for payment_id in payment_summary["payment_ids"]
+        ),
+        headers=staff_headers,
+    )
+    assert pdf_response.status_code == 200
+    assert pdf_response.mimetype == "application/pdf"
+    assert pdf_response.data.startswith(b"%PDF")
 
     overpayment = record_customer_payment(current["invoice_number"], 251, "fifo-payment-over")
     assert overpayment.status_code == 400
