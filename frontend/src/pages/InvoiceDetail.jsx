@@ -27,6 +27,8 @@ export default function InvoiceDetail() {
   const [paymentDate, setPaymentDate] = useState(initialPayment?.payload.payment_date || localDateValue);
   const [referenceNumber, setReferenceNumber] = useState(initialPayment?.payload.reference_number || "");
   const [actionError, setActionError] = useState("");
+  const [paymentMessage, setPaymentMessage] = useState("");
+  const [amountError, setAmountError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const paymentRequest = useRef(initialPayment);
   const { data, loading, error } = useApi(
@@ -62,20 +64,37 @@ export default function InvoiceDetail() {
   async function recordPayment(event) {
     event.preventDefault();
     setActionError("");
+    setPaymentMessage("");
+    setAmountError("");
+    const enteredAmount = Number(amount);
+    if (!Number.isFinite(enteredAmount) || enteredAmount <= 0) {
+      setAmountError("Enter a payment amount greater than zero.");
+      return;
+    }
+    if (enteredAmount > sale.total_customer_outstanding_lkr) {
+      setAmountError(
+        `Payment cannot exceed the total customer outstanding of ${formatLkr(sale.total_customer_outstanding_lkr)}.`,
+      );
+      return;
+    }
     setSubmitting(true);
     try {
       const payload = {
-        amount_lkr: Number(amount),
+        amount_lkr: enteredAmount,
         payment_method: method,
         payment_date: paymentDate,
         reference_number: referenceNumber,
+        allocation_scope: "customer_fifo",
       };
       paymentRequest.current = preparePaymentAttempt(invoiceNumber, payload);
-      await api.addPayment(invoiceNumber, payload, paymentRequest.current.key);
+      const response = await api.addPayment(invoiceNumber, payload, paymentRequest.current.key);
       clearPendingPaymentAttempt(invoiceNumber, paymentRequest.current.fingerprint);
       paymentRequest.current = null;
       setAmount("");
       setReferenceNumber("");
+      setPaymentMessage(
+        `Payment recorded and allocated oldest invoice first across ${response.allocations.length} invoice${response.allocations.length === 1 ? "" : "s"}.`,
+      );
       setRefresh((value) => value + 1);
     } catch (requestError) {
       setActionError(requestError.message || "Unable to record payment");
@@ -102,6 +121,7 @@ export default function InvoiceDetail() {
         }
       />
       {actionError ? <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{actionError}</p> : null}
+      {paymentMessage ? <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{paymentMessage}</p> : null}
       {error ? <ErrorState message={error} /> : null}
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(280px,0.7fr)]">
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -132,10 +152,13 @@ export default function InvoiceDetail() {
               <div className="flex justify-between"><dt className="text-slate-500">Status</dt><dd className="capitalize">{sale.payment_status.replace("_", " ")}</dd></div>
             </dl>
           </section>
-          {sale.balance_due_lkr > 0 ? (
+          {sale.status === "completed" && sale.total_customer_outstanding_lkr > 0 ? (
             <form onSubmit={recordPayment} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <h2 className="font-semibold text-slate-900">Record payment</h2>
-              <input required type="number" min="0.01" max={sale.balance_due_lkr} step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="Amount (LKR)" className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+              <h2 className="font-semibold text-slate-900">Record customer payment</h2>
+              <p className="text-sm text-slate-600">Total customer outstanding: <span className="font-semibold text-slate-900">{formatLkr(sale.total_customer_outstanding_lkr)}</span></p>
+              <p className="text-xs text-slate-500">The payment is applied to the oldest unpaid invoice first, then continues to newer invoices if a balance remains.</p>
+              <input required type="number" min="0.01" max={sale.total_customer_outstanding_lkr} step="0.01" value={amount} onChange={(event) => { setAmount(event.target.value); setAmountError(""); }} placeholder="Amount (LKR)" className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+              {amountError ? <p role="alert" className="text-sm text-red-700">{amountError}</p> : null}
               <select value={method} onChange={(event) => setMethod(event.target.value)} className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm">
                 <option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="other">Other</option>
               </select>
