@@ -133,8 +133,14 @@ export const api = {
     }),
   exportCreditReport: (format, params) =>
     requestBlob(withParams(`/api/credit/export/${format}`, params)),
-  invoicePdf: (invoiceNumber) =>
-    requestBlob(`/api/invoices/${encodeURIComponent(invoiceNumber)}/pdf`),
+  invoicePdf: (invoiceNumber, paymentIds = []) => {
+    const query = new URLSearchParams();
+    paymentIds.forEach((paymentId) => query.append("payment_id", paymentId));
+    const suffix = query.toString();
+    return requestBlob(
+      `/api/invoices/${encodeURIComponent(invoiceNumber)}/pdf${suffix ? `?${suffix}` : ""}`,
+    );
+  },
   exportReport: async (params) => {
     return requestBlob(withParams("/api/reports/export", params));
   },
