@@ -25,6 +25,7 @@ from auth import roles_required
 from business_services import (
     BusinessError,
     create_sale,
+    customer_previous_outstanding,
     parse_money,
     parse_quantity,
     payment_totals,
@@ -972,7 +973,13 @@ def invoice_detail(invoice_number: str):
     sale = _get_sale(invoice_number)
     if sale is None:
         return jsonify({"error": "Invoice not found"}), 404
-    return jsonify({"sale": serialize_sale(sale, g.current_user)})
+    sale_data = serialize_sale(sale, g.current_user)
+    previous_outstanding = customer_previous_outstanding(sale.customer_id, sale.id)
+    sale_data["previous_outstanding_lkr"] = float(previous_outstanding)
+    sale_data["total_customer_outstanding_lkr"] = float(
+        previous_outstanding + Decimal(str(sale_data["balance_due_lkr"]))
+    )
+    return jsonify({"sale": sale_data})
 
 
 @business_bp.post("/invoices/<invoice_number>/payments")
