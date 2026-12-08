@@ -10,6 +10,7 @@ from app import create_app
 from extensions import db
 import models
 from models.identity import Role, User
+from models.sales import Sale
 
 
 @pytest.fixture
@@ -333,6 +334,13 @@ def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
     assert sale["amount_paid_lkr"] == 50
     assert sale["balance_due_lkr"] == 150
     assert sale["payment_status"] == "partially_paid"
+    initial_invoice_detail = client.get(
+        f"/api/invoices/{sale['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert initial_invoice_detail.status_code == 200
+    assert initial_invoice_detail.json["sale"]["previous_outstanding_lkr"] == 0
+    assert initial_invoice_detail.json["sale"]["total_customer_outstanding_lkr"] == 150
 
     repeated = client.post("/api/sales", json=sale_payload, headers=staff_headers)
     assert repeated.status_code == 201
@@ -366,6 +374,21 @@ def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
         headers=owner_headers,
     )
     assert owner_sale_response.status_code == 201
+    staff_invoice_before_payment = client.get(
+        f"/api/invoices/{sale['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert staff_invoice_before_payment.status_code == 200
+    assert staff_invoice_before_payment.json["sale"]["previous_outstanding_lkr"] == 100
+    assert staff_invoice_before_payment.json["sale"]["balance_due_lkr"] == 150
+    assert staff_invoice_before_payment.json["sale"]["total_customer_outstanding_lkr"] == 250
+    owner_invoice_before_payment = client.get(
+        f"/api/invoices/{owner_sale_response.json['sale']['invoice_number']}",
+        headers=owner_headers,
+    )
+    assert owner_invoice_before_payment.json["sale"]["previous_outstanding_lkr"] == 150
+    assert owner_invoice_before_payment.json["sale"]["total_customer_outstanding_lkr"] == 250
+
     staff_credit = client.get("/api/credit", headers=credit_headers).json
     assert [row["invoice_number"] for row in staff_credit["invoices"]] == [sale["invoice_number"]]
     owner_credit = client.get(
@@ -431,6 +454,25 @@ def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
     assert customer_credit.json["summary"]["outstanding_balance_lkr"] == 0
     assert customer_credit.json["paid_invoices"][0]["payment_status"] == "paid"
     assert len(customer_credit.json["payment_history"]) == 2
+    staff_invoice_after_payment = client.get(
+        f"/api/invoices/{sale['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert staff_invoice_after_payment.json["sale"]["balance_due_lkr"] == 0
+    assert staff_invoice_after_payment.json["sale"]["previous_outstanding_lkr"] == 100
+    assert staff_invoice_after_payment.json["sale"]["total_customer_outstanding_lkr"] == 100
+
+    with client.application.app_context():
+        returned_invoice = db.session.get(Sale, owner_sale_response.json["sale"]["id"])
+        returned_invoice.status = "returned"
+        db.session.commit()
+    staff_invoice_after_return = client.get(
+        f"/api/invoices/{sale['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert staff_invoice_after_return.json["sale"]["previous_outstanding_lkr"] == 0
+    assert staff_invoice_after_return.json["sale"]["total_customer_outstanding_lkr"] == 0
+
     for export_format in ("csv", "xlsx", "pdf"):
         export_response = client.get(f"/api/credit/export/{export_format}", headers=credit_headers)
         assert export_response.status_code == 200
