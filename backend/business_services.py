@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload
 
 from extensions import db
 from models.catalog import Customer, Inventory, Product
@@ -415,3 +416,174 @@ def record_payment(sale: Sale, user: User, payload: dict) -> Payment:
         db.session.rollback()
         raise
     return payment
+
+
+def _customer_payment_key(request_key: str, sale_id: int) -> str:
+    digest = hashlib.sha256(f"{request_key}:{sale_id}".encode("utf-8")).hexdigest()
+    return f"CUSTPAY:{digest}"
+
+
+def record_customer_payment(
+    customer_id: int,
+    current_sale_id: int,
+    user: User,
+    payload: dict,
+) -> list[tuple[Sale, Payment]]:
+    request_key = payload.get("idempotency_key")
+    if not isinstance(request_key, str) or not 8 <= len(request_key) <= 80:
+        raise BusinessError("Idempotency-Key must contain 8 to 80 characters")
+
+    amount = parse_money(payload.get("amount_lkr"), "amount_lkr", allow_zero=False)
+    payment_method = payload.get("payment_method")
+    if payment_method not in PAYMENT_METHODS:
+        raise BusinessError("A valid payment method is required")
+    reference_number = str(payload.get("reference_number", "")).strip()[:120] or None
+    raw_payment_date = payload.get("payment_date")
+    if raw_payment_date:
+        try:
+            payment_day = date.fromisoformat(raw_payment_date)
+        except (TypeError, ValueError) as exc:
+            raise BusinessError("payment_date must use YYYY-MM-DD format") from exc
+        if payment_day.isoformat() != raw_payment_date or payment_day > datetime.now(LOCAL_ZONE).date():
+            raise BusinessError("payment_date must be a valid date no later than today")
+        payment_date = datetime.combine(payment_day, time.min, tzinfo=timezone.utc)
+    else:
+        payment_date = datetime.combine(
+            datetime.now(LOCAL_ZONE).date(),
+            time.min,
+            tzinfo=LOCAL_ZONE,
+        ).astimezone(timezone.utc)
+
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "scope": "customer_fifo",
+                "customer_id": customer_id,
+                "amount_lkr": str(amount),
+                "payment_method": payment_method,
+                "reference_number": reference_number,
+                "payment_date": payment_date.isoformat(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    sales = db.session.scalars(
+        select(Sale)
+        .options(selectinload(Sale.payments))
+        .where(
+            Sale.customer_id == customer_id,
+            Sale.status == "completed",
+        )
+        .order_by(Sale.sale_date, Sale.id)
+        .with_for_update()
+    ).all()
+    sales_by_id = {sale.id: sale for sale in sales}
+    current_sale = sales_by_id.get(current_sale_id)
+    if current_sale is None:
+        raise BusinessError("Customer payments can only be recorded from a completed invoice", 409)
+
+    balances = {
+        sale.id: payment_totals(sale)[1]
+        for sale in sales
+    }
+    base_payment = Payment.query.filter_by(idempotency_key=request_key).first()
+    if base_payment is not None and base_payment.request_fingerprint != fingerprint:
+        raise BusinessError("Idempotency-Key has already been used for a different payment", 409)
+    if base_payment is not None:
+        first_allocation_id = base_payment.sale_id
+    else:
+        first_allocation_id = next(
+            (sale.id for sale in sales if balances[sale.id] > 0),
+            None,
+        )
+    candidate_keys = {
+        sale.id: request_key if sale.id == first_allocation_id else _customer_payment_key(request_key, sale.id)
+        for sale in sales
+    }
+
+    def existing_allocations() -> list[tuple[Sale, Payment]]:
+        payment_by_key = {
+            payment.idempotency_key: (sale, payment)
+            for sale in sales
+            for payment in sale.payments
+            if payment.idempotency_key in candidate_keys.values()
+        }
+        found = [
+            payment_by_key[key]
+            for key in candidate_keys.values()
+            if key in payment_by_key
+        ]
+        if not found:
+            return []
+        if (
+            base_payment is None
+            or any(payment.request_fingerprint != fingerprint for _sale, payment in found)
+            or sum((payment.amount_lkr for _sale, payment in found), start=Decimal("0.00")) != amount
+        ):
+            raise BusinessError("Idempotency-Key has already been used for a different payment", 409)
+        return found
+
+    replay = existing_allocations()
+    if replay:
+        return replay
+    if base_payment is not None:
+        raise BusinessError("The original customer payment allocation could not be verified", 409)
+
+    total_outstanding = sum(balances.values(), start=Decimal("0.00")).quantize(CENT)
+    if amount > total_outstanding:
+        raise BusinessError("Payment exceeds the customer's total outstanding balance")
+    if total_outstanding <= 0:
+        raise BusinessError("Customer has no outstanding invoice balance", 409)
+
+    remaining = amount
+    allocations: list[tuple[Sale, Payment]] = []
+    for sale in sales:
+        balance = balances[sale.id]
+        if balance <= 0 or remaining <= 0:
+            continue
+        allocated_amount = min(balance, remaining).quantize(CENT)
+        payment = Payment(
+            sale=sale,
+            idempotency_key=candidate_keys[sale.id],
+            request_fingerprint=fingerprint,
+            amount_lkr=allocated_amount,
+            payment_method=payment_method,
+            reference_number=reference_number,
+            payment_date=payment_date,
+            received_by=user.id,
+        )
+        db.session.add(payment)
+        db.session.add(
+            AuditLog(
+                user_id=user.id,
+                action="payment_recorded",
+                entity_type="sale",
+                entity_id=sale.invoice_number,
+                after_data={
+                    "amount_lkr": str(allocated_amount),
+                    "payment_method": payment_method,
+                    "allocation": "customer_fifo",
+                },
+            )
+        )
+        allocations.append((sale, payment))
+        remaining -= allocated_amount
+
+    if remaining != 0:
+        db.session.rollback()
+        raise BusinessError("Unable to allocate the full payment to outstanding invoices", 409)
+
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        replay = existing_allocations()
+        if replay:
+            return replay
+        raise BusinessError("Payment could not be saved because a record already exists", 409)
+    except SQLAlchemyError:
+        db.session.rollback()
+        raise
+    return allocations
