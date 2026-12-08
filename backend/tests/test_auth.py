@@ -498,6 +498,158 @@ def test_sale_is_atomic_idempotent_and_supports_partial_payment(client):
     assert pdf_response.data.startswith(b"%PDF")
 
 
+def test_customer_payment_allocates_fifo_across_outstanding_invoices(client):
+    owner_token = _token(client, "owner@example.com", "owner-password-123")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    staff_token = _token(client, "staff@example.com", "staff-password-123")
+    staff_headers = {"Authorization": f"Bearer {staff_token}"}
+    product_response = client.post(
+        "/api/operations/products",
+        json={
+            "product_code": "FIFO-001",
+            "name": "FIFO Test Part",
+            "category": "Filters",
+            "brand": "Toyota",
+            "unit_cost_lkr": 50,
+            "retail_price_lkr": 100,
+            "wholesale_price_lkr": 90,
+            "initial_stock": 20,
+            "minimum_stock_level": 1,
+            "maximum_stock_level": 30,
+        },
+        headers=owner_headers,
+    )
+    assert product_response.status_code == 201
+    product_id = product_response.json["item"]["id"]
+    customer_response = client.post(
+        "/api/operations/customers",
+        json={"name": "FIFO Customer", "customer_type": "retail"},
+        headers=staff_headers,
+    )
+    assert customer_response.status_code == 201
+    customer_id = customer_response.json["item"]["id"]
+
+    def create_invoice(key, quantity):
+        response = client.post(
+            "/api/sales",
+            json={
+                "idempotency_key": key,
+                "customer_id": customer_id,
+                "items": [{"product_id": product_id, "quantity": quantity}],
+            },
+            headers=staff_headers,
+        )
+        assert response.status_code == 201
+        return response.json["sale"]
+
+    oldest = create_invoice("fifo-invoice-oldest", 1)
+    middle = create_invoice("fifo-invoice-middle", 2)
+    current = create_invoice("fifo-invoice-current", 3)
+
+    def record_customer_payment(invoice_number, amount, request_key):
+        return client.post(
+            f"/api/invoices/{invoice_number}/payments",
+            json={
+                "amount_lkr": amount,
+                "payment_method": "cash",
+                "payment_date": datetime.now(ZoneInfo("Asia/Colombo")).date().isoformat(),
+                "reference_number": request_key,
+                "allocation_scope": "customer_fifo",
+            },
+            headers={**staff_headers, "Idempotency-Key": request_key},
+        )
+
+    detail = client.get(f"/api/invoices/{current['invoice_number']}", headers=staff_headers)
+    assert detail.status_code == 200
+    assert detail.json["sale"]["previous_outstanding_lkr"] == 300
+    assert detail.json["sale"]["total_customer_outstanding_lkr"] == 600
+
+    smaller_than_oldest = record_customer_payment(current["invoice_number"], 40, "fifo-payment-001")
+    assert smaller_than_oldest.status_code == 201
+    assert smaller_than_oldest.json["allocations"] == [
+        {
+            "invoice_number": oldest["invoice_number"],
+            "amount_lkr": 40,
+            "amount_paid_lkr": 40,
+            "balance_due_lkr": 60,
+            "payment_status": "partially_paid",
+        }
+    ]
+    replay = record_customer_payment(current["invoice_number"], 40, "fifo-payment-001")
+    assert replay.status_code == 201
+    assert replay.json["payments"][0]["id"] == smaller_than_oldest.json["payments"][0]["id"]
+
+    settles_oldest = record_customer_payment(current["invoice_number"], 60, "fifo-payment-002")
+    assert settles_oldest.status_code == 201
+    assert settles_oldest.json["allocations"][0]["invoice_number"] == oldest["invoice_number"]
+    assert settles_oldest.json["allocations"][0]["payment_status"] == "paid"
+
+    spans_two_invoices = record_customer_payment(current["invoice_number"], 250, "fifo-payment-003")
+    assert spans_two_invoices.status_code == 201
+    assert [row["invoice_number"] for row in spans_two_invoices.json["allocations"]] == [
+        middle["invoice_number"],
+        current["invoice_number"],
+    ]
+    assert [row["amount_lkr"] for row in spans_two_invoices.json["allocations"]] == [200, 50]
+    assert spans_two_invoices.json["allocations"][0]["payment_status"] == "paid"
+    assert spans_two_invoices.json["allocations"][1]["payment_status"] == "partially_paid"
+
+    overpayment = record_customer_payment(current["invoice_number"], 251, "fifo-payment-over")
+    assert overpayment.status_code == 400
+    assert "exceeds" in overpayment.json["error"].lower()
+
+    current_detail = client.get(
+        f"/api/invoices/{current['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert current_detail.json["sale"]["amount_paid_lkr"] == 50
+    assert current_detail.json["sale"]["balance_due_lkr"] == 250
+    assert current_detail.json["sale"]["previous_outstanding_lkr"] == 0
+    assert current_detail.json["sale"]["total_customer_outstanding_lkr"] == 250
+
+    pays_exact_total = record_customer_payment(current["invoice_number"], 250, "fifo-payment-004")
+    assert pays_exact_total.status_code == 201
+    assert pays_exact_total.json["allocations"][0]["invoice_number"] == current["invoice_number"]
+    assert pays_exact_total.json["allocations"][0]["payment_status"] == "paid"
+
+    second_customer_response = client.post(
+        "/api/operations/customers",
+        json={"name": "No Previous Balance Customer", "customer_type": "retail"},
+        headers=staff_headers,
+    )
+    second_customer_id = second_customer_response.json["item"]["id"]
+    single_invoice_response = client.post(
+        "/api/sales",
+        json={
+            "idempotency_key": "fifo-no-previous-invoice",
+            "customer_id": second_customer_id,
+            "items": [{"product_id": product_id, "quantity": 1}],
+        },
+        headers=staff_headers,
+    )
+    assert single_invoice_response.status_code == 201
+    single_invoice = single_invoice_response.json["sale"]
+    single_detail = client.get(
+        f"/api/invoices/{single_invoice['invoice_number']}",
+        headers=staff_headers,
+    )
+    assert single_detail.json["sale"]["previous_outstanding_lkr"] == 0
+    assert single_detail.json["sale"]["total_customer_outstanding_lkr"] == 100
+    too_much_for_single_invoice = record_customer_payment(
+        single_invoice["invoice_number"],
+        101,
+        "fifo-single-overpayment",
+    )
+    assert too_much_for_single_invoice.status_code == 400
+    pays_single_invoice = record_customer_payment(
+        single_invoice["invoice_number"],
+        100,
+        "fifo-single-exact",
+    )
+    assert pays_single_invoice.status_code == 201
+    assert pays_single_invoice.json["allocations"][0]["payment_status"] == "paid"
+
+
 def test_management_crud_enforces_roles_and_preserves_inactive_records(client):
     owner_token = _token(client, "owner@example.com", "owner-password-123")
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
