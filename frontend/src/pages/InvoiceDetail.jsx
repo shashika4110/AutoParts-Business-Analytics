@@ -18,6 +18,15 @@ function localDateValue() {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
+function formatInvoiceLkr(value) {
+  return new Intl.NumberFormat("en-LK", {
+    style: "currency",
+    currency: "LKR",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Number(value || 0));
+}
+
 export default function InvoiceDetail() {
   const { invoiceNumber } = useParams();
   const initialPayment = getPendingPaymentAttempt(invoiceNumber);
@@ -29,6 +38,7 @@ export default function InvoiceDetail() {
   const [actionError, setActionError] = useState("");
   const [paymentMessage, setPaymentMessage] = useState("");
   const [amountError, setAmountError] = useState("");
+  const [paymentSummary, setPaymentSummary] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const paymentRequest = useRef(initialPayment);
   const { data, loading, error } = useApi(
@@ -44,12 +54,13 @@ export default function InvoiceDetail() {
     setReferenceNumber(pending?.payload.reference_number || "");
     paymentRequest.current = pending;
     setActionError("");
+    setPaymentSummary(null);
   }, [invoiceNumber]);
 
   async function downloadPdf() {
     setActionError("");
     try {
-      const blob = await api.invoicePdf(invoiceNumber);
+      const blob = await api.invoicePdf(invoiceNumber, paymentSummary?.payment_ids || []);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -95,6 +106,7 @@ export default function InvoiceDetail() {
       setPaymentMessage(
         `Payment recorded and allocated oldest invoice first across ${response.allocations.length} invoice${response.allocations.length === 1 ? "" : "s"}.`,
       );
+      setPaymentSummary(response.payment_summary);
       setRefresh((value) => value + 1);
     } catch (requestError) {
       setActionError(requestError.message || "Unable to record payment");
@@ -106,6 +118,17 @@ export default function InvoiceDetail() {
   if (loading && !data) return <LoadingState label="Loading invoice..." />;
   if (error && !data) return <ErrorState message={error} />;
   const sale = data.sale;
+  const printableSummary = paymentSummary || {
+    subtotal_lkr: sale.subtotal_lkr,
+    discount_lkr: sale.discount_lkr,
+    current_invoice_total_lkr: sale.total_amount_lkr,
+    previous_outstanding_balance_lkr: sale.previous_outstanding_lkr,
+    current_invoice_balance_before_payment_lkr: sale.balance_due_lkr,
+    total_outstanding_before_payment_lkr: sale.total_customer_outstanding_lkr,
+    payment_received_today_lkr: 0,
+    total_customer_outstanding_after_payment_lkr: sale.total_customer_outstanding_lkr,
+    payment_status: sale.payment_status,
+  };
 
   return (
     <div className="space-y-6">
@@ -120,6 +143,63 @@ export default function InvoiceDetail() {
           </>
         }
       />
+      <article className="print-invoice">
+        <header className="mb-6 border-b border-slate-300 pb-4">
+          <h1 className="text-2xl font-bold text-slate-900">AutoParts Business</h1>
+          <p className="mt-1 text-sm text-slate-600">Sri Lanka</p>
+          <div className="mt-4 grid grid-cols-2 gap-4 text-sm">
+            <div>
+              <p><strong>Invoice:</strong> {sale.invoice_number}</p>
+              <p><strong>Date:</strong> {sale.sale_date.slice(0, 10)}</p>
+              <p><strong>Type:</strong> {sale.sale_type}</p>
+            </div>
+            <div>
+              <p><strong>Customer:</strong> {sale.customer.name}</p>
+              <p><strong>Contact:</strong> {sale.customer.contact_number || "—"}</p>
+              <p><strong>Email:</strong> {sale.customer.email || "—"}</p>
+            </div>
+          </div>
+        </header>
+        <table className="mb-6 w-full border-collapse text-left text-xs">
+          <thead>
+            <tr>
+              <th className="border border-slate-300 p-2">Code</th>
+              <th className="border border-slate-300 p-2">Product</th>
+              <th className="border border-slate-300 p-2 text-right">Qty</th>
+              <th className="border border-slate-300 p-2 text-right">Unit price</th>
+              <th className="border border-slate-300 p-2 text-right">Discount</th>
+              <th className="border border-slate-300 p-2 text-right">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sale.items.map((item) => (
+              <tr key={`${item.product_id}-${item.product_code}`}>
+                <td className="border border-slate-300 p-2">{item.product_code}</td>
+                <td className="border border-slate-300 p-2">{item.product_name}</td>
+                <td className="border border-slate-300 p-2 text-right">{item.quantity}</td>
+                <td className="border border-slate-300 p-2 text-right">{formatLkr(item.unit_price_lkr)}</td>
+                <td className="border border-slate-300 p-2 text-right">{formatLkr(item.discount_lkr)}</td>
+                <td className="border border-slate-300 p-2 text-right">{formatLkr(item.line_total_lkr)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <section className="ml-auto max-w-md space-y-2 text-sm">
+          <div className="flex justify-between"><span>Current Invoice Subtotal</span><strong>{formatInvoiceLkr(printableSummary.subtotal_lkr)}</strong></div>
+          <div className="flex justify-between"><span>Discount</span><strong>{formatInvoiceLkr(printableSummary.discount_lkr)}</strong></div>
+          <div className="flex justify-between border-b border-slate-300 pb-2"><span>Current Invoice Total</span><strong>{formatInvoiceLkr(printableSummary.current_invoice_total_lkr)}</strong></div>
+          <div className="flex justify-between pt-2"><span>Previous Outstanding Balance</span><strong>{formatInvoiceLkr(printableSummary.previous_outstanding_balance_lkr)}</strong></div>
+          <div className="flex justify-between"><span>Current Invoice Balance Before Payment</span><strong>{formatInvoiceLkr(printableSummary.current_invoice_balance_before_payment_lkr)}</strong></div>
+          <div className="flex justify-between"><span>Total Outstanding Before Payment</span><strong>{formatInvoiceLkr(printableSummary.total_outstanding_before_payment_lkr)}</strong></div>
+          <div className="flex justify-between border-t border-slate-300 pt-2"><span>Payment Received Today</span><strong>{formatInvoiceLkr(printableSummary.payment_received_today_lkr)}</strong></div>
+          <div className="flex justify-between border-t-2 border-slate-700 pt-2 text-base font-bold">
+            <span>Total Customer Outstanding After Payment</span>
+            <span>{formatInvoiceLkr(printableSummary.total_customer_outstanding_after_payment_lkr)}</span>
+          </div>
+          <div className="flex justify-between"><span>Payment Status</span><strong className="capitalize">{printableSummary.payment_status.replaceAll("_", " ")}</strong></div>
+        </section>
+        <p className="mt-8 text-sm text-slate-600">Thank you for your business.</p>
+      </article>
       {actionError ? <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{actionError}</p> : null}
       {paymentMessage ? <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{paymentMessage}</p> : null}
       {error ? <ErrorState message={error} /> : null}
