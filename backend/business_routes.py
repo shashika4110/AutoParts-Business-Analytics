@@ -29,6 +29,7 @@ from business_services import (
     parse_money,
     parse_quantity,
     payment_totals,
+    record_customer_payment,
     record_payment,
     serialize_sale,
 )
@@ -967,19 +968,22 @@ def _get_sale(invoice_number: str) -> Sale | None:
     return sale
 
 
+def _invoice_with_customer_balance(sale: Sale, user: User) -> dict:
+    sale_data = serialize_sale(sale, user)
+    previous_outstanding = customer_previous_outstanding(sale.customer_id, sale.id)
+    current_balance = payment_totals(sale)[1]
+    sale_data["previous_outstanding_lkr"] = float(previous_outstanding)
+    sale_data["total_customer_outstanding_lkr"] = float(previous_outstanding + current_balance)
+    return sale_data
+
+
 @business_bp.get("/invoices/<invoice_number>")
 @roles_required("owner", "staff")
 def invoice_detail(invoice_number: str):
     sale = _get_sale(invoice_number)
     if sale is None:
         return jsonify({"error": "Invoice not found"}), 404
-    sale_data = serialize_sale(sale, g.current_user)
-    previous_outstanding = customer_previous_outstanding(sale.customer_id, sale.id)
-    sale_data["previous_outstanding_lkr"] = float(previous_outstanding)
-    sale_data["total_customer_outstanding_lkr"] = float(
-        previous_outstanding + Decimal(str(sale_data["balance_due_lkr"]))
-    )
-    return jsonify({"sale": sale_data})
+    return jsonify({"sale": _invoice_with_customer_balance(sale, g.current_user)})
 
 
 @business_bp.post("/invoices/<invoice_number>/payments")
@@ -994,6 +998,43 @@ def add_sale_payment(invoice_number: str):
         if payload.get("idempotency_key") and payload["idempotency_key"] != idempotency_key:
             raise BusinessError("Conflicting idempotency keys were supplied")
         payload["idempotency_key"] = idempotency_key
+    if payload.get("allocation_scope") == "customer_fifo":
+        allocations = record_customer_payment(
+            sale.customer_id,
+            sale.id,
+            g.current_user,
+            payload,
+        )
+        allocation_rows = []
+        payment_rows = []
+        for allocated_sale, allocated_payment in allocations:
+            paid, balance, status = payment_totals(allocated_sale)
+            allocation_rows.append({
+                "invoice_number": allocated_sale.invoice_number,
+                "amount_lkr": float(allocated_payment.amount_lkr),
+                "amount_paid_lkr": float(paid),
+                "balance_due_lkr": float(balance),
+                "payment_status": status,
+            })
+            payment_rows.append({
+                "id": allocated_payment.id,
+                "invoice_number": allocated_sale.invoice_number,
+                "amount_lkr": float(allocated_payment.amount_lkr),
+                "payment_method": allocated_payment.payment_method,
+                "payment_date": allocated_payment.payment_date.isoformat(),
+                "reference_number": allocated_payment.reference_number,
+                "recorded_by": (
+                    allocated_payment.received_by_user.full_name
+                    if allocated_payment.received_by_user
+                    else "Unknown"
+                ),
+            })
+        return jsonify({
+            "payment": payment_rows[0],
+            "payments": payment_rows,
+            "allocations": allocation_rows,
+            "sale": _invoice_with_customer_balance(sale, g.current_user),
+        }), 201
     payment = record_payment(sale, g.current_user, payload)
     return jsonify(
         {
