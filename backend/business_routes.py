@@ -977,6 +977,79 @@ def _invoice_with_customer_balance(sale: Sale, user: User) -> dict:
     return sale_data
 
 
+def _invoice_payment_summary(sale: Sale, payment_ids: list[int] | None = None) -> dict:
+    completed_sales = db.session.scalars(
+        select(Sale)
+        .options(selectinload(Sale.payments))
+        .where(
+            Sale.customer_id == sale.customer_id,
+            Sale.status == "completed",
+        )
+    ).all()
+    balances_after = {
+        customer_sale.id: payment_totals(customer_sale)[1]
+        for customer_sale in completed_sales
+    }
+
+    selected_payments: list[Payment] = []
+    if payment_ids:
+        selected_payments = db.session.scalars(
+            select(Payment)
+            .join(Sale)
+            .where(
+                Payment.id.in_(payment_ids),
+                Payment.status == "recorded",
+                Sale.customer_id == sale.customer_id,
+                Sale.status == "completed",
+            )
+        ).all()
+        if len(selected_payments) != len(payment_ids):
+            raise BusinessError("One or more payment records do not belong to this customer", 404)
+
+    allocations_by_sale: dict[int, Decimal] = {}
+    for payment in selected_payments:
+        allocations_by_sale[payment.sale_id] = (
+            allocations_by_sale.get(payment.sale_id, Decimal("0.00")) + payment.amount_lkr
+        ).quantize(Decimal("0.01"))
+
+    current_balance_after = balances_after.get(sale.id, payment_totals(sale)[1])
+    current_invoice_balance_before = (
+        current_balance_after + allocations_by_sale.get(sale.id, Decimal("0.00"))
+    ).quantize(Decimal("0.01"))
+    previous_outstanding_before = sum(
+        (
+            balances_after[customer_sale.id]
+            + allocations_by_sale.get(customer_sale.id, Decimal("0.00"))
+            for customer_sale in completed_sales
+            if customer_sale.id != sale.id
+        ),
+        start=Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+    total_outstanding_after = sum(
+        balances_after.values(),
+        start=Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+    payment_received = sum(
+        (payment.amount_lkr for payment in selected_payments),
+        start=Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+
+    return {
+        "subtotal_lkr": float(sale.subtotal_lkr),
+        "discount_lkr": float(sale.discount_lkr),
+        "current_invoice_total_lkr": float(sale.total_amount_lkr),
+        "previous_outstanding_balance_lkr": float(previous_outstanding_before),
+        "current_invoice_balance_before_payment_lkr": float(current_invoice_balance_before),
+        "total_outstanding_before_payment_lkr": float(
+            previous_outstanding_before + current_invoice_balance_before
+        ),
+        "payment_received_today_lkr": float(payment_received),
+        "total_customer_outstanding_after_payment_lkr": float(total_outstanding_after),
+        "payment_status": payment_totals(sale)[2],
+        "payment_ids": [payment.id for payment in selected_payments],
+    }
+
+
 @business_bp.get("/invoices/<invoice_number>")
 @roles_required("owner", "staff")
 def invoice_detail(invoice_number: str):
@@ -1034,6 +1107,10 @@ def add_sale_payment(invoice_number: str):
             "payments": payment_rows,
             "allocations": allocation_rows,
             "sale": _invoice_with_customer_balance(sale, g.current_user),
+            "payment_summary": _invoice_payment_summary(
+                sale,
+                [allocated_payment.id for _allocated_sale, allocated_payment in allocations],
+            ),
         }), 201
     payment = record_payment(sale, g.current_user, payload)
     return jsonify(
@@ -1062,6 +1139,16 @@ def invoice_pdf(invoice_number: str):
     if sale is None:
         return jsonify({"error": "Invoice not found"}), 404
     data = serialize_sale(sale, g.current_user)
+    payment_id_values = request.args.getlist("payment_id")
+    if len(payment_id_values) > 100:
+        raise BusinessError("A maximum of 100 payment records can be included")
+    try:
+        payment_ids = [int(value) for value in payment_id_values]
+    except ValueError as exc:
+        raise BusinessError("payment_id values must be whole numbers") from exc
+    if any(payment_id <= 0 for payment_id in payment_ids) or len(set(payment_ids)) != len(payment_ids):
+        raise BusinessError("payment_id values must be unique positive whole numbers")
+    payment_summary = _invoice_payment_summary(sale, payment_ids)
     buffer = BytesIO()
     document = SimpleDocTemplate(
         buffer,
@@ -1115,12 +1202,17 @@ def invoice_pdf(invoice_number: str):
         [
             table,
             Spacer(1, 5 * mm),
-            Paragraph(f"Subtotal: {_money_text(data['subtotal_lkr'])}", styles["Normal"]),
-            Paragraph(f"Discount: {_money_text(data['discount_lkr'])}", styles["Normal"]),
-            Paragraph(f"<b>Total: {_money_text(data['total_amount_lkr'])}</b>", styles["Heading2"]),
-            Paragraph(f"Amount paid: {_money_text(data['amount_paid_lkr'])}", styles["Normal"]),
-            Paragraph(f"Balance due: {_money_text(data['balance_due_lkr'])}", styles["Normal"]),
-            Paragraph(f"Payment status: {escape(data['payment_status'].replace('_', ' ').title())}", styles["Normal"]),
+            Paragraph(f"Current Invoice Subtotal: {_money_text(payment_summary['subtotal_lkr'])}", styles["Normal"]),
+            Paragraph(f"Discount: {_money_text(payment_summary['discount_lkr'])}", styles["Normal"]),
+            Paragraph(f"<b>Current Invoice Total: {_money_text(payment_summary['current_invoice_total_lkr'])}</b>", styles["Normal"]),
+            Spacer(1, 2 * mm),
+            Paragraph(f"Previous Outstanding Balance: {_money_text(payment_summary['previous_outstanding_balance_lkr'])}", styles["Normal"]),
+            Paragraph(f"Current Invoice Balance Before Payment: {_money_text(payment_summary['current_invoice_balance_before_payment_lkr'])}", styles["Normal"]),
+            Paragraph(f"Total Outstanding Before Payment: {_money_text(payment_summary['total_outstanding_before_payment_lkr'])}", styles["Normal"]),
+            Spacer(1, 2 * mm),
+            Paragraph(f"<b>Payment Received Today: {_money_text(payment_summary['payment_received_today_lkr'])}</b>", styles["Normal"]),
+            Paragraph(f"<b>Total Customer Outstanding After Payment: {_money_text(payment_summary['total_customer_outstanding_after_payment_lkr'])}</b>", styles["Normal"]),
+            Paragraph(f"Payment Status: {escape(payment_summary['payment_status'].replace('_', ' ').title())}", styles["Normal"]),
             Spacer(1, 8 * mm),
             Paragraph("Thank you for your business.", styles["Normal"]),
         ]
