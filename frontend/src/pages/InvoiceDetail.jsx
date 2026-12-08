@@ -122,11 +122,13 @@ export default function InvoiceDetail() {
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <h2 className="mb-4 font-semibold text-slate-900">Payment summary</h2>
             <dl className="space-y-3 text-sm">
-              <div className="flex justify-between"><dt className="text-slate-500">Subtotal</dt><dd>{formatLkr(sale.subtotal_lkr)}</dd></div>
+              <div className="flex justify-between"><dt className="text-slate-500">Invoice subtotal</dt><dd>{formatLkr(sale.subtotal_lkr)}</dd></div>
               <div className="flex justify-between"><dt className="text-slate-500">Discount</dt><dd>{formatLkr(sale.discount_lkr)}</dd></div>
-              <div className="flex justify-between border-t border-slate-100 pt-3 font-semibold"><dt>Total</dt><dd>{formatLkr(sale.total_amount_lkr)}</dd></div>
-              <div className="flex justify-between"><dt className="text-slate-500">Paid</dt><dd>{formatLkr(sale.amount_paid_lkr)}</dd></div>
-              <div className="flex justify-between font-semibold text-amber-700"><dt>Balance due</dt><dd>{formatLkr(sale.balance_due_lkr)}</dd></div>
+              <div className="flex justify-between border-t border-slate-100 pt-3 font-semibold"><dt>Current invoice total</dt><dd>{formatLkr(sale.total_amount_lkr)}</dd></div>
+              <div className="flex justify-between"><dt className="text-slate-500">Current invoice paid</dt><dd>{formatLkr(sale.amount_paid_lkr)}</dd></div>
+              <div className="flex justify-between font-semibold text-amber-700"><dt>Current invoice balance due</dt><dd>{formatLkr(sale.balance_due_lkr)}</dd></div>
+              <div className="flex justify-between border-t border-slate-100 pt-3"><dt className="text-slate-500">Previous outstanding</dt><dd>{formatLkr(sale.previous_outstanding_lkr)}</dd></div>
+              <div className="flex justify-between border-t border-slate-100 pt-3 text-base font-bold text-slate-900"><dt>Total customer outstanding</dt><dd>{formatLkr(sale.total_customer_outstanding_lkr)}</dd></div>
               <div className="flex justify-between"><dt className="text-slate-500">Status</dt><dd className="capitalize">{sale.payment_status.replace("_", " ")}</dd></div>
             </dl>
           </section>
